@@ -41,9 +41,9 @@ function caso(n, titulo, cond, detalle){
 
 /* Manejador de archivo simulado: guarda su contenido en memoria y registra
    cada escritura, para poder afirmar que NO se escribió. */
-function handleFalso(contenido, romper){
+function handleFalso(contenido, romper, nombre){
   const h = {
-    name: "archivo-de-prueba.json",
+    name: nombre || "archivo-de-prueba.json",
     contenido, escrituras: 0,
     async getFile(){
       if(romper) throw new Error("fallo de lectura");
@@ -64,8 +64,8 @@ const conNotas = JSON.stringify({app:"prueba", notas:["una","dos"], meta:{guarda
 let S = {app:"prueba", notas:[], meta:{guardadoEn:""}};
 let avisos = [];
 
-function nuevaPersistencia(sufijo){
-  return crearPersistencia({
+function nuevaPersistencia(sufijo, extra){
+  return crearPersistencia(Object.assign({
     clave: "pruebas_guardas_" + sufijo,
     estado: () => S,
     cargarEstado: d => { S = JSON.parse(JSON.stringify(d)); },
@@ -76,7 +76,16 @@ function nuevaPersistencia(sufijo){
     clavePorContenido: s => JSON.stringify(Object.assign({}, s, {meta:{guardadoEn:""}})),
     aviso: (t) => avisos.push(t),
     marcar: () => {}, render: () => {}
-  });
+  }, extra || {}));
+}
+
+const esperar = ms => new Promise(r => setTimeout(r, ms));
+/* Espera a que algo ocurra, sin depender de cuánto frene el navegador los
+   temporizadores de una pestaña de fondo. */
+async function esperarHasta(cond, max){
+  const fin = Date.now() + (max || 5000);
+  while(!cond() && Date.now() < fin) await esperar(15);
+  return cond();
 }
 
 /* Cada ejecución arranca en limpio: si no, los respaldos de la corrida
@@ -90,8 +99,9 @@ function borrarBases(sufijos){
 
 /* ── casos ────────────────────────────────────────────────────────────── */
 (async () => {
-  await borrarBases(["a","b","c","d","e","f","g","h"]);
-  localStorage.removeItem("pruebas_guardas_f");
+  const SUFIJOS = ["a","b","c","d","e","f","g","h","i1","i2","i3","i4","i5","j1","j2","k","l","m"];
+  await borrarBases(SUFIJOS);
+  SUFIJOS.forEach(s => localStorage.removeItem("pruebas_guardas_" + s));
 
   /* A · pantalla vacía + archivo con contenido → no escribe, desvincula, avisa */
   {
@@ -115,10 +125,10 @@ function borrarBases(sufijos){
 
   /* B · pantalla vacía + archivo ilegible → no escribe, avisa */
   {
-    const P = nuevaPersistencia("b"), h = handleFalso(conNotas);
+    const P = nuevaPersistencia("b", { decidirVinculo: async () => "sobrescribir" });
+    const h = handleFalso(conNotas);
     S = {app:"prueba", notas:["algo"], meta:{}}; avisos = [];
-    window.showOpenFilePicker = async () => [h];
-    window.confirm = () => false;              // conservar lo de pantalla
+    window.showOpenFilePicker = async () => [h];   // se conserva lo de pantalla
     await P.vincular();
     const escrituras0 = h.escrituras;
     S = {app:"prueba", notas:[], meta:{}};
@@ -219,6 +229,177 @@ function borrarBases(sufijos){
     const r = await P.reconectarPendiente();
     caso("H", "Reconectar sin archivo recordado sale sin vincular",
          r.ok === false && r.motivo === "sin-pendiente" && P.archivo() === null, "motivo: " + r.motivo);
+  }
+
+  /* I · vincular un archivo distinto de la pantalla: tres salidas, y cerrar
+     nunca sobrescribe */
+  {
+    const pantalla = () => ({app:"prueba", notas:["mía"], meta:{}});
+
+    let recibio = null;
+    const P1 = nuevaPersistencia("i1", { decidirVinculo: async (res, nom) => { recibio = [res, nom]; return null; } });
+    const h1 = handleFalso(conNotas);
+    S = pantalla(); window.showOpenFilePicker = async () => [h1];
+    const r1 = await P1.vincular();
+    caso("I1", "decidirVinculo cancela: ni escribe, ni vincula, ni cambia la pantalla",
+         r1.ok === false && r1.motivo === "cancelado" && h1.escrituras === 0 && P1.archivo() === null
+           && S.notas.length === 1 && S.notas[0] === "mía" && h1.contenido === conNotas
+           && recibio && recibio[0] === "2 notas" && recibio[1] === h1.name,
+         "motivo: " + r1.motivo + " · escrituras: " + h1.escrituras + " · recibió: " + JSON.stringify(recibio));
+
+    /* sin decidirVinculo propio: el confirm() de último recurso, cerrado dos veces */
+    let preguntas = 0;
+    window.confirm = () => { preguntas++; return false; };
+    const P2 = nuevaPersistencia("i2"), h2 = handleFalso(conNotas);
+    S = pantalla(); window.showOpenFilePicker = async () => [h2];
+    const r2 = await P2.vincular();
+    caso("I2", "Con el confirm() por defecto, cancelar no vincula ni sobrescribe",
+         r2.ok === false && h2.escrituras === 0 && P2.archivo() === null && S.notas[0] === "mía",
+         "preguntas: " + preguntas + " · escrituras: " + h2.escrituras);
+
+    const P3 = nuevaPersistencia("i3", { decidirVinculo: async () => "sobrescribir" });
+    const h3 = handleFalso(conNotas);
+    S = pantalla(); window.showOpenFilePicker = async () => [h3];
+    const r3 = await P3.vincular();
+    caso("I3", "decidirVinculo «sobrescribir»: una sola escritura, con lo de pantalla",
+         r3.ok === true && h3.escrituras === 1 && JSON.parse(h3.contenido).notas[0] === "mía"
+           && P3.archivo() === h3,
+         "escrituras: " + h3.escrituras);
+
+    const P4 = nuevaPersistencia("i4", { decidirVinculo: async () => "cargar" });
+    const h4 = handleFalso(conNotas);
+    S = pantalla(); window.showOpenFilePicker = async () => [h4];
+    const r4 = await P4.vincular();
+    caso("I4", "decidirVinculo «cargar»: carga el archivo y no lo reescribe",
+         r4.ok === true && h4.escrituras === 0 && S.notas.length === 2 && P4.archivo() === h4,
+         "notas en pantalla: " + S.notas.length + " · escrituras: " + h4.escrituras);
+
+    const P5 = nuevaPersistencia("i5", { decidirVinculo: async () => { throw new Error("capa rota"); } });
+    const h5 = handleFalso(conNotas);
+    S = pantalla(); window.showOpenFilePicker = async () => [h5];
+    const r5 = await P5.vincular();
+    caso("I5", "Si decidirVinculo falla, cuenta como no: ni vincula ni escribe",
+         r5.ok === false && h5.escrituras === 0 && P5.archivo() === null, "motivo: " + r5.motivo);
+  }
+
+  /* J · desvincular con una escritura en cola: va al archivo anterior, y lo
+     que venga después ya no */
+  {
+    const P = nuevaPersistencia("j1", { debounceLocal: 20, debounceArchivo: 5000 });
+    const h = handleFalso(""), local = () => localStorage.getItem("pruebas_guardas_j1") || "";
+    S = {app:"prueba", notas:["base"], meta:{}};
+    window.showOpenFilePicker = async () => [h];
+    await P.vincular();
+    const e0 = h.escrituras;
+
+    /* el cambio todavía en el debounce del navegador */
+    S.notas.push("en cola"); P.tocar();
+    await P.desvincular();
+    const e1 = h.escrituras, trasDesvincular = JSON.parse(h.contenido).notas;
+
+    S = {app:"prueba", notas:["trabajo de otro archivo"], meta:{}}; P.tocar();
+    await esperarHasta(() => local().includes("trabajo de otro archivo"));
+    await esperar(60);
+    caso("J1", "Desvincular con un cambio en cola: el archivo anterior recibe ese cambio",
+         e1 === e0 + 1 && trasDesvincular.includes("en cola") && P.archivo() === null && P.pendiente() === null,
+         "escrituras al desvincular: " + (e1 - e0) + " · notas: " + trasDesvincular.join(", "));
+    caso("J2", "Lo que se haga después de desvincular no llega al archivo anterior",
+         h.escrituras === e1 && !h.contenido.includes("trabajo de otro archivo"),
+         "escrituras después: " + (h.escrituras - e1));
+
+    /* el cambio ya pasó al navegador y espera el debounce del archivo */
+    const Q = nuevaPersistencia("j2", { debounceLocal: 20, debounceArchivo: 5000 });
+    const g = handleFalso(""), localQ = () => localStorage.getItem("pruebas_guardas_j2") || "";
+    S = {app:"prueba", notas:["base"], meta:{}};
+    window.showOpenFilePicker = async () => [g];
+    await Q.vincular();
+    const f0 = g.escrituras;
+    S.notas.push("en cola del archivo"); Q.tocar();
+    await esperarHasta(() => localQ().includes("en cola del archivo"));
+    await Q.desvincular();
+    caso("J3", "Desvincular con la escritura del archivo en cola: también se vuelca antes",
+         g.escrituras === f0 + 1 && g.contenido.includes("en cola del archivo") && Q.archivo() === null,
+         "escrituras al desvincular: " + (g.escrituras - f0));
+  }
+
+  /* K · la escritura fija destino y contenido al empezar */
+  {
+    const P = nuevaPersistencia("k");
+    const h1 = handleFalso("", false, "primero.json"), h2 = handleFalso("", false, "segundo.json");
+    S = {app:"prueba", notas:["inicial"], meta:{}};
+    window.showOpenFilePicker = async () => [h1];
+    await P.vincular();
+
+    S = {app:"prueba", notas:["B del primero"], meta:{}};
+    const escritura = P.guardarArchivo();       // sin await: queda a mitad de camino
+    S = {app:"prueba", notas:["C del segundo"], meta:{}};
+    const soltar = P.desvincular();
+    const ok = await escritura; await soltar;
+    window.showOpenFilePicker = async () => [h2];
+    await P.vincular();
+    caso("K1", "Una escritura a mitad de camino termina en su archivo, con su contenido",
+         ok === true && JSON.parse(h1.contenido).notas[0] === "B del primero",
+         "primero.json: " + JSON.parse(h1.contenido).notas.join(", "));
+    caso("K2", "El contenido nuevo va solo al archivo nuevo",
+         !h1.contenido.includes("C del segundo") && JSON.parse(h2.contenido).notas[0] === "C del segundo"
+           && P.archivo() === h2,
+         "segundo.json: " + JSON.parse(h2.contenido).notas.join(", "));
+  }
+
+  /* L · guarda 2 en el navegador: una pantalla vacía no pisa trabajo guardado */
+  {
+    const k = "pruebas_guardas_l";
+    localStorage.setItem(k, conNotas);
+    let pildora = "";
+    const P = nuevaPersistencia("l", { debounceLocal: 20, marcar: t => { pildora = t; } });
+    S = {app:"prueba", notas:[], meta:{}};
+    const escribio = P.guardarLocal();
+    caso("L1", "Pantalla vacía sobre trabajo guardado en el navegador: no se escribe",
+         escribio === false && localStorage.getItem(k) === conNotas && P.localProtegido() === true,
+         "guardarLocal: " + escribio);
+    P.tocar();
+    await esperarHasta(() => pildora === "Pantalla sin trabajo: se conserva lo guardado");
+    caso("L2", "El autoguardado lo dice en la píldora y sigue sin escribir",
+         pildora === "Pantalla sin trabajo: se conserva lo guardado" && localStorage.getItem(k) === conNotas,
+         "píldora: " + pildora);
+    const forzado = P.liberarLocal();
+    caso("L3", "liberarLocal() fuerza la escritura",
+         forzado === true && JSON.parse(localStorage.getItem(k)).notas.length === 0 && P.localProtegido() === false, "");
+    S = {app:"prueba", notas:["nueva"], meta:{}};
+    caso("L4", "Con trabajo en pantalla se escribe como siempre",
+         P.guardarLocal() === true && JSON.parse(localStorage.getItem(k)).notas[0] === "nueva", "");
+    localStorage.removeItem(k);
+  }
+
+  /* M · archivoNuevo y recargarDesdeArchivo preguntan con confirmar(), no con confirm() */
+  {
+    let nativo = 0, respuesta = false, titulos = [];
+    window.confirm = () => { nativo++; return true; };
+    const P = nuevaPersistencia("m", { confirmar: async (t, html, si) => { titulos.push(t + " / " + si); return respuesta; } });
+    const h = handleFalso(conNotas);
+    window.showSaveFilePicker = async () => h;
+    S = {app:"prueba", notas:["mía"], meta:{}};
+
+    const r1 = await P.archivoNuevo();
+    caso("M1", "archivoNuevo sobre un archivo con contenido: confirmar() «no» no escribe",
+         r1.ok === false && r1.motivo === "cancelado" && h.escrituras === 0 && P.archivo() === null,
+         "pregunta: " + (titulos[0] || "ninguna"));
+    respuesta = true;
+    const r2 = await P.archivoNuevo();
+    caso("M2", "archivoNuevo con confirmar() «sí» escribe una vez",
+         r2.ok === true && h.escrituras === 1 && JSON.parse(h.contenido).notas[0] === "mía", "escrituras: " + h.escrituras);
+
+    h.contenido = conNotas;                    // cambios hechos desde otro equipo
+    respuesta = false;
+    const r3 = await P.recargarDesdeArchivo();
+    const intacta = S.notas.length === 1 && S.notas[0] === "mía";
+    respuesta = true;
+    const r4 = await P.recargarDesdeArchivo();
+    caso("M3", "recargarDesdeArchivo pregunta con confirmar(): «no» deja la pantalla, «sí» la reemplaza",
+         r3.motivo === "cancelado" && intacta && r4.ok === true && S.notas.length === 2,
+         "pregunta: " + (titulos[titulos.length - 1] || "ninguna"));
+    caso("M4", "Ninguna de las dos usa el confirm() nativo si hay confirmar()",
+         nativo === 0 && titulos.length === 4, "confirm() nativo: " + nativo + " · preguntas: " + titulos.length);
   }
 
   document.getElementById("resumen").innerHTML =

@@ -1,5 +1,5 @@
 /* ─────────────────────────────────────────────────────────────────────────
-   persistencia-segura.js · v1.1
+   persistencia-segura.js · v1.2
 
    Guardado seguro para herramientas HTML de un solo archivo que conservan el
    trabajo del usuario en localStorage y, opcionalmente, en un archivo local
@@ -40,6 +40,30 @@ function crearPersistencia(cfg) {
     aviso:  (titulo, html) => global.alert(titulo),
     marcar: (texto, tono) => {},       // píldora de estado de tu interfaz
     render: () => {},                  // repintar tras desvincular o cargar
+
+    /* decidirVinculo(resumen, nombre) -> Promise<"cargar"|"sobrescribir"|null>
+       Qué hacer al vincular un archivo cuyo contenido es distinto del de
+       pantalla. Tres salidas, no dos: cargar el archivo, sobrescribirlo con lo
+       de pantalla, o no vincular. Cerrar la capa es «no vincular»; nunca
+       sobrescribe. Cualquier otra respuesta, o un fallo, también es «no».
+       Los confirm() de aquí son el último recurso: ponle tu capa de tres botones. */
+    decidirVinculo: (resumen, nombre) => {
+      if (global.confirm("«" + nombre + "» contiene " + resumen + " y no coincide con lo " +
+            "que tienes en pantalla.\n\n" +
+            "Aceptar: cargar el archivo y reemplazar lo de pantalla.\n" +
+            "Cancelar: ver las otras opciones."))
+        return Promise.resolve("cargar");
+      return Promise.resolve(global.confirm("¿Sobrescribir «" + nombre + "» con lo que " +
+            "tienes en pantalla?\n\n" +
+            "Aceptar: sobrescribir el archivo.\n" +
+            "Cancelar: no vincular; el archivo queda intacto.") ? "sobrescribir" : null);
+    },
+
+    /* confirmar(titulo, htmlCuerpo, textoSi) -> Promise<boolean>. Como aviso:
+       el confirm() de aquí es el último recurso; ponle tu capa, donde
+       cerrarla sea «no». */
+    confirmar: (titulo, html, textoSi) => Promise.resolve(global.confirm(
+      titulo + "\n\n" + String(html).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim())),
 
     /* Opcional: devuelve la firma de contenido con la que se compara un
        respaldo contra el anterior. Úsala para excluir marcas de hora, para que
@@ -133,9 +157,28 @@ function crearPersistencia(cfg) {
      escritura. Se conserva el texto crudo para poder rescatarlo. */
   let ilegibleLocal = false, crudoLocal = null;
 
-  function guardarLocal() {
+  /* GUARDA 2 aplicada también al navegador: una pantalla sin trabajo —en
+     blanco, o el ejemplo sin tocar— no reemplaza un trabajo guardado. Sin
+     esto, cargar el ejemplo y cerrar la pestaña (el `beforeunload` llama a
+     guardarLocal) borraba lo guardado. Lo guardado se queda; en cuanto la
+     pantalla tenga trabajo, se escribe como siempre. `forzar` es para cuando
+     el usuario decidió descartar a propósito. */
+  let protegidoLocal = false;
+  function hayTrabajoGuardado() {
+    let raw = null;
+    try { raw = localStorage.getItem(CLAVE); } catch (e) { return false; }
+    if (!raw) return false;
+    try { return !C.datosVacios(JSON.parse(raw)); }
+    catch (e) { return true; }               // ilegible: tampoco se pisa
+  }
+  function guardarLocal(forzar) {
     if (!almacenOK) return false;
     if (ilegibleLocal) return false;        // ← no se escribe sobre lo que no se pudo leer
+    if (forzar !== true && C.estadoVacio() && hayTrabajoGuardado()) {
+      protegidoLocal = true; sucio = false; // en pantalla no hay nada que valga la pena guardar
+      return false;
+    }
+    protegidoLocal = false;
     try { localStorage.setItem(CLAVE, JSON.stringify(C.estado())); sucio = false; return true; }
     catch (e) { almacenOK = false; return false; }
   }
@@ -156,7 +199,7 @@ function crearPersistencia(cfg) {
   }
   /* El bloqueo lo levanta el usuario, nunca la app sola: primero que rescate
      el contenido, después decide descartarlo. */
-  function liberarLocal() { ilegibleLocal = false; crudoLocal = null; return guardarLocal(); }
+  function liberarLocal() { ilegibleLocal = false; crudoLocal = null; return guardarLocal(true); }
 
   /* ── respaldo rotativo ────────────────────────────────────────────────
      Las últimas versiones previas a una escritura, en IndexedDB. Es el
@@ -188,23 +231,29 @@ function crearPersistencia(cfg) {
      archivo no se pierde. Se paga una lectura extra solo en el caso raro
      (pantalla vacía), no en el camino normal. */
   async function guardarArchivo() {
-    if (!fileHandle) return false;
+    /* Destino y contenido se fijan al pedir el guardado, antes de esperar
+       nada: si mientras tanto se cambia de archivo y la pantalla cambia, a
+       este archivo va lo que había, nunca el contenido nuevo, y al nuevo no
+       llega lo del anterior. */
+    const h = fileHandle;
+    if (!h) return false;
+    const vacio = C.estadoVacio(), txt = JSON.stringify(C.estado(), null, 2);
 
-    if (C.estadoVacio()) {
+    if (vacio) {
       let d = null, fallo = false;
-      try { d = await leerJSONde(fileHandle); } catch (e) { fallo = true; }
+      try { d = await leerJSONde(h); } catch (e) { fallo = true; }
 
       if (fallo) {
         C.aviso("No se escribió el archivo",
-          "No se pudo leer <b>" + esc(fileHandle.name) + "</b> y en pantalla no hay " +
+          "No se pudo leer <b>" + esc(h.name) + "</b> y en pantalla no hay " +
           "contenido, así que no se escribió nada. El archivo quedó intacto.");
         return false;
       }
       if (!C.datosVacios(d)) {
         /* Desvincular, no solo abortar: si el manejador sigue puesto, el
            siguiente cambio vuelve a intentarlo y el aviso se repite sin fin. */
-        const nom = fileHandle.name;
-        fileHandle = null; olvidarHandle();
+        const nom = h.name;
+        if (fileHandle === h) { fileHandle = null; olvidarHandle(); }
         C.aviso("Se protegió tu archivo",
           "<b>" + esc(nom) + "</b> contiene " + esc(C.resumen(d)) + " y esta pantalla " +
           "está vacía. No se escribió nada y se desvinculó el archivo.<br><br>" +
@@ -217,11 +266,11 @@ function crearPersistencia(cfg) {
 
     try {
       await respaldar();
-      const w = await fileHandle.createWritable();
-      await w.write(JSON.stringify(C.estado(), null, 2));
+      const w = await h.createWritable();
+      await w.write(txt);
       await w.close();
       sucio = false; ultimoGuardadoTs = Date.now(); ultimoDestino = "archivo";
-      C.marcar("Guardado en " + fileHandle.name, "vinc");
+      if (fileHandle === h) C.marcar("Guardado en " + h.name, "vinc");
       return true;
     } catch (e) { return false; }
   }
@@ -232,15 +281,19 @@ function crearPersistencia(cfg) {
     C.marcar("Cambios sin guardar…", "warn");
     clearTimeout(tLocal);
     tLocal = setTimeout(() => {
+      tLocal = null;                       // desvincular() mira si quedó algo en cola
       const ok = guardarLocal();
       if (fileHandle) {
         clearTimeout(tArchivo);
         tArchivo = setTimeout(async () => {
+          tArchivo = null;
           if (!await guardarArchivo()) C.marcar("No se pudo escribir el archivo", "warn");
         }, C.debounceArchivo);
       } else {
         ultimoGuardadoTs = Date.now(); ultimoDestino = "navegador";
-        C.marcar(ok ? "Guardado en el navegador" : "Sin autoguardado — descarga el JSON",
+        C.marcar(ok ? "Guardado en el navegador"
+                 : protegidoLocal ? "Pantalla sin trabajo: se conserva lo guardado"
+                 : "Sin autoguardado — descarga el JSON",
                  ok ? "ok" : "warn");
       }
     }, C.debounceLocal);
@@ -300,10 +353,12 @@ function crearPersistencia(cfg) {
       if (!C.estadoVacio() && clave(d) === clave(C.estado())) {
         cargar = false; escribir = false;      /* son iguales: no hay nada que preguntar */
       } else if (!C.estadoVacio()) {
-        cargar = global.confirm(
-          "El archivo contiene " + C.resumen(d) + ".\n\n" +
-          "Aceptar: cargar el archivo y reemplazar lo que tienes en pantalla.\n" +
-          "Cancelar: conservar lo de pantalla y sobrescribir el archivo con ello.");
+        /* Tres salidas, no dos: con un confirm() quien cancelaba para salir
+           sobrescribía el archivo. Ahora cerrar no vincula ni escribe nada. */
+        let r = null;
+        try { r = await C.decidirVinculo(C.resumen(d), h.name); } catch (e) { r = null; }
+        if (r !== "cargar" && r !== "sobrescribir") return { ok: false, motivo: "cancelado" };
+        cargar = r === "cargar";
       }
       if (cargar) { C.cargarEstado(d); guardarLocal(); escribir = false; }
     }
@@ -318,6 +373,19 @@ function crearPersistencia(cfg) {
     return { ok: true };
   }
 
+  /* Soltar el archivo. Lo que quedó en cola es trabajo sobre ESE archivo: se
+     escribe antes de soltarlo, o el temporizador dispararía ya sin archivo (o
+     sobre el siguiente). También se olvida el pendiente: si no, «Reconectar»
+     lo traería de vuelta sobre otro contenido. */
+  async function desvincular() {
+    const enCola = tLocal !== null || tArchivo !== null;
+    clearTimeout(tLocal); clearTimeout(tArchivo); tLocal = tArchivo = null;
+    if (enCola) { guardarLocal(); if (fileHandle) await guardarArchivo(); }
+    fileHandle = null; handlePendiente = null;
+    await olvidarHandle();
+    C.render();
+  }
+
   /* Crear un archivo nuevo. Si el elegido ya tenía contenido, se pregunta. */
   async function archivoNuevo() {
     if (!global.showSaveFilePicker) return { ok: false, motivo: "sin-api" };
@@ -326,9 +394,10 @@ function crearPersistencia(cfg) {
         suggestedName: C.nombreArchivo(), types: C.tiposArchivo });
       let d = null;
       try { d = await leerJSONde(h); } catch (e) { d = null; }
-      if (d && !C.datosVacios(d) && !global.confirm(
-            "Ese archivo ya contiene " + C.resumen(d) + ".\n\n" +
-            "Aceptar: sobrescribirlo con lo que tienes en pantalla.\nCancelar: no hacer nada."))
+      if (d && !C.datosVacios(d) && !await C.confirmar("Sobrescribir " + esc(h.name),
+            "<p>Ese archivo ya contiene " + esc(C.resumen(d)) + ".</p>" +
+            "<p>Si sigues, se sobrescribe con lo que tienes en pantalla. Cancelar no hace nada.</p>",
+            "Sobrescribir"))
         return { ok: false, motivo: "cancelado" };
       await guardarHandle(h);
       await activarHandle(h);
@@ -342,8 +411,9 @@ function crearPersistencia(cfg) {
     try {
       const d = await leerJSONde(fileHandle);
       if (!d) return { ok: false, motivo: "vacio" };
-      if (!global.confirm("Se reemplazará lo que tienes en pantalla por el contenido del " +
-                          "archivo (" + C.resumen(d) + "). ¿Continuar?"))
+      if (!await C.confirmar("Recargar desde " + esc(fileHandle.name),
+            "<p>Se reemplazará lo que tienes en pantalla por el contenido del archivo (" +
+            esc(C.resumen(d)) + ").</p>", "Recargar"))
         return { ok: false, motivo: "cancelado" };
       C.cargarEstado(d); guardarLocal(); C.render();
       C.marcar("Recargado desde " + fileHandle.name, "vinc");
@@ -489,7 +559,7 @@ function crearPersistencia(cfg) {
     tocar, guardarLocal, restaurarLocal, guardarArchivo, descargar,
     /* archivo */
     vincular, archivoNuevo, recargarDesdeArchivo, reconectarRecordado, reconectarPendiente,
-    desvincular: async () => { fileHandle = null; await olvidarHandle(); C.render(); },
+    desvincular,
     /* respaldos */
     respaldos, respaldar,
     /* pestañas y arranque */
@@ -497,7 +567,9 @@ function crearPersistencia(cfg) {
     /* lectura fallida del navegador */
     localIlegible: () => ilegibleLocal,
     crudoIlegible: () => crudoLocal,
-    liberarLocal
+    liberarLocal,
+    /* pantalla sin trabajo que no pisó lo guardado en el navegador */
+    localProtegido: () => protegidoLocal
   };
 }
 

@@ -32,6 +32,9 @@ li button{padding:4px 9px}
 .caja{background:#fff;border-radius:10px;max-width:520px;padding:20px 22px}
 .caja h2{margin:0 0 8px;font-size:16px;color:var(--azul)}
 .caja p{margin:0 0 14px;font-size:13px}
+#preguntaCuerpo{font-size:13px;margin:0 0 14px}
+.botones{display:flex;flex-wrap:wrap;gap:7px}
+#capaPregunta{z-index:60}   /* puede abrirse encima del bloqueo */
 </style>
 </head>
 <body>
@@ -45,6 +48,7 @@ li button{padding:4px 9px}
     <button id="bVincular">Abrir y vincular archivo</button>
     <button id="bNuevo">Archivo nuevo</button>
     <button id="bRecargar">Recargar del archivo</button>
+    <button id="bDesvincular">Desvincular</button>
     <button id="bDescargar">Descargar JSON</button>
     <button id="bRespaldos">Respaldos</button>
   </div>
@@ -63,6 +67,9 @@ li button{padding:4px 9px}
     almacenamiento del sitio en las herramientas del navegador y recarga: la
     pantalla arranca vacía, pero el archivo no se sobrescribe — aparece el aviso
     y se desvincula. <br><br>
+    <b>Vincular un archivo distinto de la pantalla</b> ofrece tres salidas: cargarlo,
+    sobrescribirlo o no vincular. Cerrar el cuadro (Esc o clic fuera) es no vincular:
+    nunca sobrescribe. <br><br>
     <b>La guarda 3:</b> abre este mismo archivo en una segunda pestaña.
   </div>
 </div>
@@ -72,6 +79,13 @@ li button{padding:4px 9px}
 <div class="capa" id="capaAviso"><div class="caja">
   <h2 id="avisoTitulo"></h2><p id="avisoCuerpo"></p>
   <button id="avisoCerrar">Entendido</button>
+</div></div>
+
+<!-- Las preguntas tampoco usan confirm(): con dos botones, quien cancelaba para
+     salir terminaba sobrescribiendo. Cerrar esta capa siempre es «no». -->
+<div class="capa" id="capaPregunta"><div class="caja">
+  <h2 id="preguntaTitulo"></h2><div id="preguntaCuerpo"></div>
+  <div class="botones" id="preguntaBotones"></div>
 </div></div>
 
 <div class="capa" id="capaBloqueo"><div class="caja">
@@ -94,10 +108,31 @@ function render(){
     `<li><input value="${esc(t)}" data-i="${i}"><button data-rm="${i}">Quitar</button></li>`).join("")
     || `<li style="border:none;color:#5B6B7B">Sin notas todavía.</li>`;
   $("#bRecargar").style.display = P.archivo() ? "" : "none";
+  $("#bDesvincular").style.display = P.archivo() ? "" : "none";
   /* tras recargar, el archivo recordado espera un clic para volver a escribirse */
   const pend = !P.archivo() && P.pendiente();
   $("#bReconectar").style.display = pend ? "" : "none";
   if(pend) $("#bReconectar").textContent = "Reconectar " + P.pendiente().name;
+}
+/* preguntar(titulo, html, botones) -> Promise con el `valor` del botón pulsado.
+   Esc o un clic fuera de la caja resuelven null: cerrar nunca es «sí». */
+function preguntar(titulo, html, botones){
+  return new Promise(res => {
+    const capa = $("#capaPregunta"), caja = $("#preguntaBotones");
+    $("#preguntaTitulo").textContent = titulo;
+    $("#preguntaCuerpo").innerHTML = html;
+    caja.innerHTML = "";
+    const cerrar = v => { capa.classList.remove("ver"); document.removeEventListener("keydown", tecla); res(v); };
+    const tecla = ev => { if(ev.key === "Escape") cerrar(null); };
+    botones.forEach(b => {
+      const el = document.createElement("button");
+      el.textContent = b.texto; el.onclick = () => cerrar(b.valor);
+      caja.appendChild(el);
+    });
+    capa.onclick = ev => { if(ev.target === capa) cerrar(null); };
+    document.addEventListener("keydown", tecla);
+    capa.classList.add("ver");
+  });
 }
 function marcar(txt, tono){
   const p = $("#estado"); p.textContent = txt; p.className = "pill "+(tono||"");
@@ -116,6 +151,16 @@ const P = crearPersistencia({
   aviso: (titulo, html) => { $("#avisoTitulo").textContent = titulo;
                              $("#avisoCuerpo").innerHTML = html;
                              $("#capaAviso").classList.add("ver"); },
+  /* tres salidas al vincular; cerrar = no vincular */
+  decidirVinculo: (resumen, nombre) => preguntar("Abrir " + nombre,
+    "<p><b>" + esc(nombre) + "</b> contiene " + esc(resumen) + " y no coincide con lo que " +
+    "tienes en pantalla. ¿Qué hago?</p>",
+    [{ texto: "Cargar el archivo", valor: "cargar" },
+     { texto: "Sobrescribirlo con lo de pantalla", valor: "sobrescribir" },
+     { texto: "No vincular", valor: null }]),
+  confirmar: (titulo, html, textoSi) => preguntar(titulo, html,
+    [{ texto: textoSi || "Aceptar", valor: true }, { texto: "Cancelar", valor: false }])
+    .then(v => v === true),
   marcar, render
 });
 
@@ -137,6 +182,8 @@ $("#bVincular").onclick = async () => {
 $("#bReconectar").onclick = async () => { await P.reconectarPendiente(); render(); };
 $("#bNuevo").onclick    = async () => { await P.archivoNuevo(); render(); };
 $("#bRecargar").onclick = async () => { await P.recargarDesdeArchivo(); render(); };
+/* lo que estaba en cola se escribe en este archivo antes de soltarlo */
+$("#bDesvincular").onclick = async () => { await P.desvincular(); marcar("Archivo desvinculado", ""); render(); };
 $("#bDescargar").onclick = () => P.descargar();
 $("#bRespaldos").onclick = async () => {
   const lista = await P.respaldos();
@@ -162,8 +209,10 @@ $("#bloqueoReintentar").onclick = async () => {
   }
   $("#capaBloqueo").classList.remove("ver"); P.entrar({alArrancar:arrancar});
 };
-$("#bloqueoIgual").onclick = () => {
-  if(!confirm("Los cambios de una pestaña pueden sobrescribir los de la otra. ¿Continuar?")) return;
+$("#bloqueoIgual").onclick = async () => {
+  if(!await preguntar("Abrir de todos modos",
+       "<p>Los cambios de una pestaña pueden sobrescribir los de la otra.</p>",
+       [{ texto: "Abrir igual", valor: true }, { texto: "Cancelar", valor: false }])) return;
   $("#capaBloqueo").classList.remove("ver"); P.entrar({alArrancar:arrancar});
 };
 
