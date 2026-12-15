@@ -148,20 +148,59 @@ if (fallo || !d) {
 
 let escribir = true;
 if (!estadoVacio()) {
-  if (confirm(/* cargar el archivo o conservar la pantalla */)) {
-    cargarEstado(d); escribir = false;
-  }
+  const r = await decidirVinculo(resumen(d), h.name);  // "cargar" | "sobrescribir" | null
+  if (r !== "cargar" && r !== "sobrescribir") return;  // ← cerrar = no vincular
+  if (r === "cargar") { cargarEstado(d); escribir = false; }
 } else { cargarEstado(d); escribir = false; }
 
 await activarHandle(h, escribir);   // escribir solo si NO se acaba de cargar
 ```
 
-Dos detalles que importan:
+Los detalles que importan:
 
 - `fallo` es una bandera aparte de `d`. Distinguir «no se pudo leer» de «se leyó
   y está vacío» permite dar mensajes distintos y decidir distinto.
 - Si se acaba de cargar el contenido del archivo, **no hay nada que escribir de
   vuelta**. Escribir ahí solo añade una oportunidad de fallar.
+- Si el archivo coincide con la pantalla (según `clavePorContenido`), no hay nada
+  que preguntar: se vincula sin preguntar y sin escribir.
+- **Tres salidas, no dos.** Con un `confirm()` —Aceptar carga, Cancelar
+  sobrescribe— quien cancelaba *para salir* borraba su archivo. La pregunta
+  tiene tres respuestas: cargar el archivo, sobrescribirlo con la pantalla o no
+  vincular. **Cerrar el cuadro es no vincular, nunca sobrescribir**; una
+  respuesta desconocida o un error cuentan igual.
+
+**La misma guarda, un piso más abajo: `localStorage`.** Si en el navegador había
+algo guardado y no se pudo leer (JSON roto, o de otra herramienta), la pantalla
+arranca con lo que ponga la app — en blanco o un ejemplo — y el primer
+autoguardado, o el `beforeunload`, lo escribe encima. Es el mismo error del
+archivo: una lectura fallida que termina en escritura.
+
+```js
+function restaurarLocal() {
+  let raw = null;
+  try { raw = localStorage.getItem(CLAVE); } catch (e) { return false; }
+  if (!raw) return false;                  // no había nada: sí se puede escribir
+  try { const d = JSON.parse(raw); if (!validar(d)) throw 0; cargarEstado(d); return true; }
+  catch (e) { ilegibleLocal = true; crudoLocal = raw; return false; }   // ← bloqueado
+}
+function guardarLocal() {
+  if (ilegibleLocal) return false;         // no se escribe sobre lo que no se pudo leer
+  /* … */
+}
+```
+
+El autoguardado queda en pausa hasta que el usuario decide: `P.crudoIlegible()`
+le permite descargar el contenido tal cual, y recién después `P.liberarLocal()`
+lo descarta y reanuda. La app nunca levanta el bloqueo sola.
+
+**Reconectar el archivo recordado sin volver a buscarlo.** Tras recargar la
+página, el navegador vuelve a pedir permiso de escritura y eso exige un clic: el
+manejador queda en `P.pendiente()`. Si la interfaz no lo muestra, todo se guarda
+solo en el navegador y el usuario cree que sigue escribiendo en su archivo.
+`P.reconectarPendiente()`, llamado desde un clic, pide el permiso y vincula por
+el mismo camino que `P.vincular()`, con la guarda 1 puesta. Conviene que el
+botón de guardar diga *Reconectar* mientras haya uno pendiente.
 
 ### Guarda 2 — nunca escribir vacío sobre contenido
 
@@ -204,6 +243,27 @@ async function guardarArchivo(){
   return true;
 }
 ```
+
+**Destino y contenido se fijan al empezar.** `guardarArchivo` copia el
+manejador y el texto a escribir antes del primer `await`. Si mientras respalda
+el usuario cambia de archivo y la pantalla cambia, el archivo anterior recibe lo
+que había, nunca el contenido nuevo, y al nuevo no llega lo del anterior.
+
+```js
+const h = fileHandle;                         // no `fileHandle` después de un await
+if (!h) return false;
+const vacio = estadoVacio(), txt = JSON.stringify(S, null, 2);
+/* … guarda 2 con `vacio` y `h`, respaldo … */
+const w = await h.createWritable(); await w.write(txt); await w.close();
+```
+
+**La misma guarda en el navegador.** Una pantalla sin trabajo —en blanco, o el
+ejemplo sin tocar— tampoco reemplaza lo guardado en `localStorage`: el
+`beforeunload` llama a `guardarLocal()` y bastaba abrir el ejemplo y cerrar la
+pestaña para borrarlo. `guardarLocal()` no escribe si la pantalla está vacía y
+lo guardado no; `P.localProtegido()` lo indica y la píldora dice *«Pantalla sin
+trabajo: se conserva lo guardado»*. En cuanto la pantalla tenga trabajo se
+escribe como siempre. `P.liberarLocal()` llama a `guardarLocal(true)`, que fuerza.
 
 **Desvincular, no solo abortar.** Si se aborta pero el `fileHandle` sigue
 puesto, el siguiente cambio vuelve a intentarlo y el usuario recibe el aviso una
@@ -352,6 +412,15 @@ pierde trabajo aunque haya archivo. La condición correcta es solo `sucio`.
 
 ---
 
+### 5.3 · Desvincular sin perder lo que estaba en cola
+
+Lo que espera en el *debounce* al desvincular es trabajo sobre **ese** archivo.
+`P.desvincular()` lo escribe antes de soltarlo —si no, el temporizador
+dispararía ya sin archivo, o sobre el siguiente— y olvida también el manejador
+pendiente, para que *Reconectar* no lo traiga de vuelta sobre otro contenido.
+
+---
+
 ## 6 · Checklist para revisar una app de este tipo
 
 **Flujo de escritura**
@@ -361,10 +430,16 @@ pierde trabajo aunque haya archivo. La condición correcta es solo `sucio`.
 - [ ] ¿La función que escribe comprueba que hay algo que escribir?
 - [ ] ¿Se escribe de vuelta contenido que se acaba de leer, sin necesidad?
 - [ ] Cuando se aborta una escritura peligrosa, ¿se desvincula el destino o el ciclo se repite?
+- [ ] Al vincular un archivo distinto de la pantalla, ¿cerrar o cancelar puede sobrescribirlo?
+- [ ] ¿Una escritura en curso puede terminar en otro archivo, o con el contenido de después?
+- [ ] Al desvincular, ¿se pierde o se desvía lo que estaba en cola?
 
 **Estado y arranque**
 
 - [ ] ¿Qué pasa si `localStorage` viene vacío y hay un archivo recordado?
+- [ ] ¿Y si `localStorage` trae algo ilegible? ¿El autoguardado o el `beforeunload` lo pisan?
+- [ ] ¿Una pantalla vacía, o el ejemplo, puede pisar el trabajo guardado en el navegador?
+- [ ] Tras recargar, ¿el usuario ve que su archivo espera permiso, o todo se guarda solo en el navegador sin que lo note?
 - [ ] ¿El usuario nota cuando la app arrancó en blanco, o parece normal?
 - [ ] ¿Se distingue «no se pudo leer» de «se leyó y está vacío»?
 
@@ -379,7 +454,7 @@ pierde trabajo aunque haya archivo. La condición correcta es solo `sucio`.
 
 - [ ] ¿Hay versiones anteriores recuperables sin salir de la app?
 - [ ] ¿La restauración depende del mismo almacenamiento que pudo fallar?
-- [ ] ¿Los avisos críticos son descartables con Enter sin leerse?
+- [ ] ¿Los avisos y las preguntas críticas son descartables con Enter sin leerse?
 
 ---
 
@@ -403,6 +478,14 @@ const handleFalso = (contenido, romper) => ({
 | B | vacío | ilegible | no escribe · avisa |
 | C | con contenido | cualquiera | escribe · genera respaldo |
 | D | con contenido | cualquiera | segunda escritura idéntica no gasta ranura |
+| F | — | — (`localStorage` ilegible) | no autoguarda encima · conserva el texto crudo · solo `liberarLocal()` reanuda |
+| G | con contenido | idéntico a la pantalla | vincula sin preguntar y sin escribir |
+| H | cualquiera | ninguno pendiente | `reconectarPendiente()` sale con `sin-pendiente` |
+| I | con contenido | distinto de la pantalla | `decidirVinculo`: cerrar o fallar no escribe ni vincula · «sobrescribir» escribe una vez · «cargar» carga sin escribir |
+| J | con cambios en cola | vinculado | `desvincular()` vuelca la cola al archivo anterior; lo de después ya no le llega |
+| K | cambia a mitad de una escritura | se cambia de archivo | la escritura termina en su archivo con su contenido; el nuevo recibe solo lo nuevo |
+| L | vacío | — (`localStorage` con trabajo) | no se pisa · la píldora lo dice · `liberarLocal()` fuerza |
+| M | con contenido | con contenido | `archivoNuevo` y `recargarDesdeArchivo` preguntan con `confirmar()`, no con `confirm()` |
 
 Están implementados en `pruebas.html`, que los ejecuta contra el módulo de
 referencia y muestra el resultado en una tabla.
@@ -446,6 +529,10 @@ const P = crearPersistencia({
   validar:      d => !!(d && d.app === "mi-app"),  // ¿este JSON es mío?
   resumen:      d => (d.notas||[]).length + " notas",  // para los avisos
   aviso:        (titulo, html) => miCapaDeAviso(titulo, html),   // NO alert()
+  /* tres botones; cerrar la capa resuelve null = no vincular */
+  decidirVinculo: (resumen, nombre) => miCapa(nombre + " contiene " + resumen,
+                    ["cargar", "sobrescribir", null]),
+  confirmar:    (titulo, html, textoSi) => miCapaSiNo(titulo, html, textoSi), // Promise<boolean>
   marcar:       (txt, tono) => pintarPildora(txt, tono),
   render:       () => pintar()
 });
@@ -453,17 +540,27 @@ const P = crearPersistencia({
 P.iniciar({ alBloquear: mostrarBloqueo, alArrancar: habia => pintar() });
 ```
 
+`decidirVinculo` y `confirmar` son opcionales y tienen un `confirm()` de último
+recurso; el de `decidirVinculo` pregunta en dos pasos para que cancelar nunca
+sobrescriba. Las opciones anteriores siguen igual. `demo.html` trae una capa de
+preguntas mínima que sirve de modelo.
+
 | Método | Qué hace |
 |---|---|
 | `P.tocar()` | Llámalo en cada cambio del usuario: autoguarda con *debounce* al navegador y, si hay archivo vinculado, a disco |
 | `P.vincular()` | Abre el selector y vincula con la **guarda 1** puesta |
+| `P.reconectarPendiente()` | Tras recargar, pide permiso para el archivo recordado y lo vincula con la **guarda 1**; llamarlo desde un clic |
 | `P.archivoNuevo()` | Crea un archivo y vincula, preguntando si el elegido ya tenía contenido |
 | `P.guardarArchivo()` | Escritura con la **guarda 2** y respaldo previo |
-| `P.recargarDesdeArchivo()` | Trae los cambios hechos desde otro equipo |
+| `P.recargarDesdeArchivo()` | Trae los cambios hechos desde otro equipo, previa `confirmar()` |
+| `P.desvincular()` | Suelta el archivo, escribiendo antes lo que estaba en cola |
+| `P.guardarLocal(forzar)` | Escribe en el navegador con la **guarda 2**; `true` la salta |
 | `P.descargar(nombre)` | Exporta el JSON, sin depender de la File System Access API |
 | `P.respaldos()` | Las últimas versiones previas a una escritura |
 | `P.iniciar(op)` / `P.entrar(op)` | Arranque con la **guarda 3**; `entrar` es la salida del bloqueo |
-| `P.archivo()`, `P.sucio()`, `P.ultimoGuardado()` | Estado, para pintar la interfaz |
+| `P.archivo()`, `P.pendiente()`, `P.sucio()`, `P.ultimoGuardado()` | Estado, para pintar la interfaz |
+| `P.localIlegible()`, `P.crudoIlegible()`, `P.liberarLocal()` | `localStorage` que no se pudo leer: avisar, ofrecer descargarlo y, a pedido del usuario, reanudar |
+| `P.localProtegido()` | La pantalla vacía no pisó el trabajo guardado en el navegador |
 
 El aviso al cerrar con cambios pendientes y la liberación del turno de pestaña
 quedan registrados por el propio módulo.
